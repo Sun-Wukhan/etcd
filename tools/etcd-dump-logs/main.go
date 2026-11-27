@@ -17,6 +17,7 @@ package main
 import (
 	"bufio"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,6 +35,7 @@ import (
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.etcd.io/etcd/pkg/v3/pbutil"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/raftpb"
@@ -48,6 +50,7 @@ const (
 )
 
 func main() {
+	snapfile := flag.String("start-snap", "", "The base name of snapshot file to start dumping")
 	waldir := flag.String("wal-dir", "", "If set, dumps WAL from the informed path, rather than following the standard 'data_dir/member/wal/' location")
 	startIndex := flag.Uint64("start-index", 0, "The index to start dumping (inclusive). If unspecified, dumps from the index of the last snapshot.")
 	endIndex := flag.Uint64("end-index", math.MaxUint64, "The index to stop dumping (exclusive)")
@@ -69,6 +72,10 @@ and output a hex encoded line of binary for each input line`)
 	}
 	dataDir := flag.Args()[0]
 
+	if *snapfile != "" && *startIndex != 0 {
+		log.Fatal("start-snap and start-index flags cannot be used together.")
+	}
+
 	startFromIndex := false
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "start-index" {
@@ -77,11 +84,11 @@ and output a hex encoded line of binary for each input line`)
 	})
 
 	if !*raw {
-		ents := readUsingReadAll(lg, startFromIndex, startIndex, endIndex, dataDir, waldir)
+		ents := readUsingReadAll(lg, startFromIndex, startIndex, endIndex, snapfile, dataDir, waldir)
 
 		fmt.Printf("WAL entries: %d\n", len(ents))
 		if len(ents) > 0 {
-			fmt.Printf("lastIndex=%d\n", ents[len(ents)-1].GetIndex())
+			fmt.Printf("lastIndex=%d\n", ents[len(ents)-1].Index)
 		}
 
 		fmt.Printf("%4s\t%10s\ttype\tdata", "term", "index")
@@ -92,7 +99,8 @@ and output a hex encoded line of binary for each input line`)
 
 		listEntriesType(*entrytype, *streamdecoder, ents)
 	} else {
-		if *entrytype != defaultEntryTypes ||
+		if *snapfile != "" ||
+			*entrytype != defaultEntryTypes ||
 			*streamdecoder != "" {
 			log.Fatalf("Flags --entry-type, --stream-decoder, --entrytype not supported in the RAW mode.")
 		}
@@ -105,16 +113,12 @@ and output a hex encoded line of binary for each input line`)
 	}
 }
 
-func readUsingReadAll(lg *zap.Logger, startFromIndex bool, startIndex *uint64, endIndex *uint64, dataDir string, waldir *string) []*raftpb.Entry {
+func readUsingReadAll(lg *zap.Logger, startFromIndex bool, startIndex *uint64, endIndex *uint64, snapfile *string, dataDir string, waldir *string) []*raftpb.Entry {
 	var (
-		walsnap = &walpb.Snapshot{}
-		err     error
+		walsnap  walpb.Snapshot
+		snapshot *raftpb.Snapshot
+		err      error
 	)
-
-	wd := *waldir
-	if wd == "" {
-		wd = walDir(dataDir)
-	}
 
 	endAtIndex := *endIndex < math.MaxUint64
 	if startFromIndex {
@@ -126,20 +130,38 @@ func readUsingReadAll(lg *zap.Logger, startFromIndex bool, startIndex *uint64, e
 		index := *startIndex
 		walsnap.Index = &index
 	} else {
-		walsnap, err = latestSnapshot(lg, wd)
-		if err != nil {
-			log.Fatalf("Failed reading latest WAL snapshot entry: %v", err)
+		if *snapfile == "" {
+			ss := snap.New(lg, snapDir(dataDir))
+			snapshot, err = ss.Load()
+		} else {
+			snapshot, err = snap.Read(lg, filepath.Join(snapDir(dataDir), *snapfile))
 		}
 
-		if walsnap.GetIndex() == 0 && walsnap.GetTerm() == 0 {
+		switch {
+		case err == nil:
+			walsnap.Index, walsnap.Term = new(snapshot.Metadata.GetIndex()), new(snapshot.Metadata.GetTerm())
+			nodes := genIDSlice(snapshot.Metadata.ConfState.Voters)
+
+			confStateJSON, merr := json.Marshal(snapshot.Metadata.ConfState)
+			if merr != nil {
+				confStateJSON = []byte(fmt.Sprintf("confstate err: %v", merr))
+			}
+			fmt.Printf("Snapshot:\nterm=%d index=%d nodes=%s confstate=%s\n",
+				walsnap.Term, walsnap.Index, nodes, confStateJSON)
+		case errors.Is(err, snap.ErrNoSnapshot):
 			fmt.Print("Snapshot:\nempty\n")
-		} else {
-			fmt.Printf("Snapshot:\nterm=%d index=%d\n", walsnap.GetTerm(), walsnap.GetIndex())
+		default:
+			log.Fatalf("Failed loading snapshot: %v", err)
 		}
 		fmt.Println("Start dumping log entries from snapshot.")
 	}
 
-	w, err := wal.OpenForRead(zap.NewExample(), wd, walsnap)
+	wd := *waldir
+	if wd == "" {
+		wd = walDir(dataDir)
+	}
+
+	w, err := wal.OpenForRead(zap.NewExample(), wd, &walsnap)
 	if err != nil {
 		log.Fatalf("Failed opening WAL: %v", err)
 	}
@@ -154,9 +176,9 @@ func readUsingReadAll(lg *zap.Logger, startFromIndex bool, startIndex *uint64, e
 		log.Printf("Failed reading all WAL: %v", err)
 	}
 	id, cid := parseWALMetadata(wmetadata)
-	vid := types.ID(state.GetVote())
+	vid := types.ID(*state.Vote)
 	fmt.Printf("WAL metadata:\nnodeID=%s clusterID=%s term=%d commitIndex=%d vote=%s\n",
-		id, cid, state.GetTerm(), state.GetCommit(), vid)
+		id, cid, state.Term, state.Commit, vid)
 	if endAtIndex {
 		entries := make([]*raftpb.Entry, 0)
 		for _, e := range ents {
@@ -172,14 +194,6 @@ func readUsingReadAll(lg *zap.Logger, startFromIndex bool, startIndex *uint64, e
 	return ents
 }
 
-func latestSnapshot(lg *zap.Logger, walDir string) (walsnap *walpb.Snapshot, err error) {
-	walSnaps, err := wal.ValidSnapshotEntries(lg, walDir)
-	if err != nil || len(walSnaps) == 0 {
-		return &walpb.Snapshot{}, err
-	}
-	return walSnaps[len(walSnaps)-1], nil
-}
-
 func walDir(dataDir string) string { return filepath.Join(dataDir, "member", "wal") }
 
 func snapDir(dataDir string) string { return filepath.Join(dataDir, "member", "snap") }
@@ -190,6 +204,14 @@ func parseWALMetadata(b []byte) (id, cid types.ID) {
 	id = types.ID(metadata.GetNodeID())
 	cid = types.ID(metadata.GetClusterID())
 	return id, cid
+}
+
+func genIDSlice(a []uint64) []types.ID {
+	ids := make([]types.ID, len(a))
+	for i, id := range a {
+		ids[i] = types.ID(id)
+	}
+	return ids
 }
 
 type EntryFilter func(e *raftpb.Entry) (bool, string)
@@ -268,16 +290,16 @@ func printInternalRaftRequest(entry *raftpb.Entry) {
 		if rr.AuthUserChangePassword != nil && rr.AuthUserChangePassword.Password != "" {
 			rr.AuthUserChangePassword.Password = "<value removed>"
 		}
-		fmt.Printf("%4d\t%10d\tnorm\t%s", entry.GetTerm(), entry.GetIndex(), rr.String())
+		fmt.Printf("%4d\t%10d\tnorm\t%s", entry.Term, entry.Index, rr.String())
 	}
 }
 
 func printUnknownNormal(entry *raftpb.Entry) {
-	fmt.Printf("%4d\t%10d\tnorm\t???", entry.GetTerm(), entry.GetIndex())
+	fmt.Printf("%4d\t%10d\tnorm\t???", entry.Term, entry.Index)
 }
 
 func printConfChange(entry *raftpb.Entry) {
-	fmt.Printf("%4d\t%10d", entry.GetTerm(), entry.GetIndex())
+	fmt.Printf("%4d\t%10d", entry.Term, entry.Index)
 	fmt.Print("\tconf")
 	var r raftpb.ConfChange
 	if err := proto.Unmarshal(entry.Data, &r); err != nil {
@@ -285,11 +307,6 @@ func printConfChange(entry *raftpb.Entry) {
 	} else {
 		fmt.Printf("\tmethod=%s id=%s", *r.Type, types.ID(*r.NodeId))
 	}
-}
-
-// printRequest prints the legacy v2 request, which we don't support anymore.
-func printRequest(entry *raftpb.Entry) {
-	fmt.Printf("%4d\t%10d\tnorm\tv2 request", entry.GetTerm(), entry.GetIndex())
 }
 
 // evaluateEntrytypeFlag evaluates entry-type flag and choose proper filter/filters to filter entries
@@ -334,7 +351,6 @@ func listEntriesType(entrytype string, streamdecoder string, ents []*raftpb.Entr
 	entryFilters := evaluateEntrytypeFlag(entrytype)
 	printerMap := map[string]EntryPrinter{
 		"InternalRaftRequest": printInternalRaftRequest,
-		"Request":             printRequest,
 		"ConfigChange":        printConfChange,
 		"UnknownNormal":       printUnknownNormal,
 	}
